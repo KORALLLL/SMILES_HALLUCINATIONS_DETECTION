@@ -1,178 +1,157 @@
-"""
-probe.py — Hallucination probe classifier (student-implemented).
-
-Implements ``HallucinationProbe``, a binary MLP that classifies feature
-vectors as truthful (0) or hallucinated (1).  Called from ``solution.py``
-via ``evaluate.run_evaluation``.  All four public methods (``fit``,
-``fit_hyperparameters``, ``predict``, ``predict_proba``) must be implemented
-and their signatures must not change.
-"""
-
 from __future__ import annotations
 
-import numpy as np
-import torch
-import torch.nn as nn
+import numpy as np, torch, torch.nn as nn
+from sklearn.decomposition import PCA
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.kernel_approximation import Nystroem
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score
+from sklearn.model_selection import StratifiedKFold
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+
+BASELINE_DIM = 7242
+ENRICH_DIM = 91
+EXPECTED_DIM = BASELINE_DIM + ENRICH_DIM
+INNER_FOLDS = 5
+RNG = 42
+
+
+def lr_pca(C, pca_dim):
+    return Pipeline([
+        ("sc", StandardScaler()),
+        ("pca", PCA(n_components=pca_dim, random_state=RNG)),
+        ("clf", LogisticRegression(C=C, max_iter=5000, solver="lbfgs", random_state=RNG))])
+
+
+def hgb():
+    return HistGradientBoostingClassifier(
+        max_iter=300, learning_rate=0.05, max_depth=4,
+        l2_regularization=2.0, random_state=RNG)
+
+
+def rbf(pca_dim):
+    return Pipeline([
+        ("sc", StandardScaler()),
+        ("pca", PCA(n_components=pca_dim, random_state=RNG)),
+        ("rbf", Nystroem(gamma=1.0 / pca_dim, n_components=200, random_state=RNG)),
+        ("clf", LogisticRegression(C=0.5, max_iter=5000, random_state=RNG))])
+
+
+def mlp(pca_dim):
+    return Pipeline([
+        ("sc", StandardScaler()),
+        ("pca", PCA(n_components=pca_dim, random_state=RNG)),
+        ("clf", MLPClassifier(hidden_layer_sizes=(64,), activation="relu",
+                              alpha=1e-2, max_iter=400, early_stopping=True,
+                              validation_fraction=0.15, batch_size=64,
+                              random_state=RNG))])
+
+
+def lr(C): return Pipeline([
+        ("sc", StandardScaler()),
+        ("clf", LogisticRegression(C=C, max_iter=5000, random_state=RNG))])
+
+
+def slice_baseline(X): return X[:, :BASELINE_DIM]
+def slice_enrich(X): return X[:, BASELINE_DIM:]
+def slice_all(X): return X
+
+
+BASE_SPECS = [
+    ("lr_pca32",  slice_baseline, lambda: lr_pca(C=1e-3, pca_dim=32)),
+    ("lr_pca128", slice_baseline, lambda: lr_pca(C=1e-3, pca_dim=128)),
+    ("hgb_full",  slice_all,      hgb),
+    ("rbf_pca64", slice_baseline, lambda: rbf(pca_dim=64)),
+    ("mlp_pca64", slice_baseline, lambda: mlp(pca_dim=64)),
+    ("lr_enrich", slice_enrich,   lambda: lr(C=1.0)),
+]
 
 
 class HallucinationProbe(nn.Module):
-    """Binary classifier that detects hallucinations from hidden-state features.
-
-    Extends ``torch.nn.Module``; the default architecture is a single
-    hidden-layer MLP with ``StandardScaler`` pre-processing.  The network is
-    built lazily in ``fit()`` once the feature dimension is known.
-    """
-
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__()
-        self._net: nn.Sequential | None = None  # built lazily in fit()
-        self._scaler = StandardScaler()
-        self._threshold: float = 0.5  # tuned by fit_hyperparameters()
+        self.base_models = []
+        self.meta_model = None
+        self.threshold = 0.5
+        self.dummy = nn.Parameter(torch.zeros(1), requires_grad=False)
 
-    # ------------------------------------------------------------------
-    # STUDENT: Replace or extend the network definition below.
-    # ------------------------------------------------------------------
-    def _build_network(self, input_dim: int) -> None:
-        """Instantiate the network layers.
+    def forward(self, x):
+        return torch.zeros(x.shape[0])
 
-        Called once at the start of ``fit()`` when ``input_dim`` is known.
+    @staticmethod
+    def meta_factory():
+        return LogisticRegression(C=1.0, max_iter=5000, random_state=RNG)
 
-        Args:
-            input_dim: Feature vector dimensionality.
-        """
-        self._net = nn.Sequential(
-            nn.Linear(input_dim, 256),
-            nn.ReLU(),
-            nn.Linear(256, 1),
-        )
+    def fit(self, X, y):
+        X = np.asarray(X, dtype=np.float32)
+        y = np.asarray(y).astype(int)
 
-    # ------------------------------------------------------------------
+        n_bases = len(BASE_SPECS)
+        oof = np.zeros((len(y), n_bases), dtype=np.float64)
+        skf = StratifiedKFold(n_splits=INNER_FOLDS, shuffle=True, random_state=RNG)
+        for itr, ite in skf.split(X, y):
+            for j, (_, slicer, factory) in enumerate(BASE_SPECS):
+                m = factory()
+                
+                m.fit(slicer(X[itr]), y[itr])
+                oof[ite, j] = m.predict_proba(slicer(X[ite]))[:, 1]
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass — returns raw logits of shape ``(n_samples,)``.
+        meta = self.meta_factory()
+        meta.fit(oof, y)
+        self.meta_model = meta
 
-        Args:
-            x: Float tensor of shape ``(n_samples, feature_dim)``.
+        self.base_models = []
+        for _, slicer, factory in BASE_SPECS:
+            m = factory()
+            m.fit(slicer(X), y)
+            self.base_models.append((slicer, m))
 
-        Returns:
-            1-D tensor of raw (pre-sigmoid) logits.
-        """
-        if self._net is None:
-            raise RuntimeError(
-                "Network has not been built yet. Call fit() before forward()."
-            )
-        return self._net(x).squeeze(-1)
+        meta_oof = np.zeros(len(y), dtype=np.float64)
+        for itr, ite in skf.split(oof, y):
+            m2 = self.meta_factory()
+            m2.fit(oof[itr], y[itr])
+            meta_oof[ite] = m2.predict_proba(oof[ite])[:, 1]
 
-    def fit(self, X: np.ndarray, y: np.ndarray) -> "HallucinationProbe":
-        """Train the probe on labelled feature vectors.
+        grid = np.linspace(0.05, 0.95, 91)
+        best_t, best_f1 = 0.5, -1.0
 
-        Scales features with ``StandardScaler``, builds the network if needed,
-        and optimises with Adam + ``BCEWithLogitsLoss``.
 
-        Args:
-            X: Feature matrix of shape ``(n_samples, feature_dim)``.
-            y: Integer label vector of shape ``(n_samples,)``; 0 = truthful,
-               1 = hallucinated.
 
-        Returns:
-            ``self`` (for method chaining).
-        """
-        X_scaled = self._scaler.fit_transform(X)
 
-        self._build_network(X_scaled.shape[1])
-
-        X_t = torch.from_numpy(X_scaled).float()
-        y_t = torch.from_numpy(y.astype(np.float32))
-
-        # Weight positive examples by neg/pos ratio to handle class imbalance.
-        n_pos = int(y.sum())
-        n_neg = len(y) - n_pos
-        pos_weight = torch.tensor([n_neg / max(n_pos, 1)], dtype=torch.float32)
-        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-
-        # ------------------------------------------------------------------
-        # STUDENT: Replace or extend the training loop below.
-        # ------------------------------------------------------------------
-        optimizer = torch.optim.Adam(self.parameters(), lr=1e-3)
-
-        self.train()
-        for _ in range(200):
-            optimizer.zero_grad()
-            logits = self(X_t)
-            loss = criterion(logits, y_t)
-            loss.backward()
-            optimizer.step()
-        # ------------------------------------------------------------------
-
-        self.eval()
+        for t in grid:
+            f = f1_score(y, (meta_oof >= t).astype(int), zero_division=0)
+            if f > best_f1:
+                best_f1, best_t = f, float(t)
+        self.threshold = best_t
         return self
 
-    def fit_hyperparameters(
-        self, X_val: np.ndarray, y_val: np.ndarray
-    ) -> "HallucinationProbe":
-        """Tune the decision threshold on a validation set to maximise F1.
-
-        The chosen threshold is stored in ``self._threshold`` and used by
-        subsequent ``predict`` calls.  Call this after ``fit`` and before
-        ``predict``.
-
-        Args:
-            X_val: Validation feature matrix of shape
-                   ``(n_val_samples, feature_dim)``.
-            y_val: Integer label vector of shape ``(n_val_samples,)``;
-                   0 = truthful, 1 = hallucinated.
-
-        Returns:
-            ``self`` (for method chaining).
-        """
+    def fit_hyperparameters(self, X_val, y_val):
+        X_val = np.asarray(X_val, dtype=np.float32)
+        y_val = np.asarray(y_val).astype(int)
         probs = self.predict_proba(X_val)[:, 1]
-
-        # Candidate thresholds: unique predicted probabilities plus a coarse grid.
         candidates = np.unique(np.concatenate([probs, np.linspace(0.0, 1.0, 101)]))
+        best_t = self.threshold
+        best_f1 = f1_score(y_val, (probs >= self.threshold).astype(int), zero_division=0)
 
-        best_threshold = 0.5
-        best_f1 = -1.0
+
+
         for t in candidates:
-            y_pred_t = (probs >= t).astype(int)
-            score = f1_score(y_val, y_pred_t, zero_division=0)
+            score = f1_score(y_val, (probs >= t).astype(int), zero_division=0)
             if score > best_f1:
                 best_f1 = score
-                best_threshold = float(t)
-
-        self._threshold = best_threshold
+                best_t = float(t)
+        self.threshold = best_t
         return self
 
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        """Predict binary labels for feature vectors.
+    def predict(self, X): return (self.predict_proba(X)[:, 1] >= self.threshold).astype(int)
 
-        Uses the decision threshold in ``self._threshold`` (default ``0.5``;
-        updated by ``fit_hyperparameters``).
-
-        Args:
-            X: Feature matrix of shape ``(n_samples, feature_dim)``.
-
-        Returns:
-            Integer array of shape ``(n_samples,)`` with values in ``{0, 1}``.
-        """
-        return (self.predict_proba(X)[:, 1] >= self._threshold).astype(int)
-
-    def predict_proba(self, X: np.ndarray) -> np.ndarray:
-        """Return class probability estimates.
-
-        Args:
-            X: Feature matrix of shape ``(n_samples, feature_dim)``.
-
-        Returns:
-            Array of shape ``(n_samples, 2)`` where column 1 contains the
-            estimated probability of the hallucinated class (label 1).
-            Used to compute AUROC.
-        """
-        X_scaled = self._scaler.transform(X)
-        X_t = torch.from_numpy(X_scaled).float()
-        with torch.no_grad():
-            logits = self(X_t)
-            prob_pos = torch.sigmoid(logits).numpy()
-        return np.stack([1.0 - prob_pos, prob_pos], axis=1)
-
+    def predict_proba(self, X):
+        X = np.asarray(X, dtype=np.float32)
+        base_p = np.column_stack([
+            m.predict_proba(slicer(X))[:, 1]
+            for slicer, m in self.base_models
+        ])
+        p = self.meta_model.predict_proba(base_p)[:, 1]
+        return np.stack([1.0 - p, p], axis=1)
